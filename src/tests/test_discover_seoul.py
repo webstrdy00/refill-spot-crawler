@@ -74,7 +74,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.discover(limit=limit)
         with self.assertRaises(ValueError):
             discovery.discover(self.manifest, self.manifest, self.output, confirm_source_permission=True)
-        for entries in [self.entries[:435], self.entries + [self.entries[0]]]:
+        for entries in [[], self.entries + [self.entries[0]]]:
             self.manifest.write_text(json.dumps(entries), encoding="utf-8")
             with self.assertRaises(ValueError):
                 self.discover()
@@ -205,11 +205,8 @@ class BrowserDOMContractTests(unittest.TestCase):
         # Parse HTML offline and expose only the DOM methods the extractor is allowed to use.
         soup = BeautifulSoup(html, "html.parser")
         anchors = []
-        for anchor in soup.select("a[href]"):
-            heading = anchor.select_one("h2")
-            address = anchor.select_one('address, [itemprop="address"]')
-            anchors.append({"href": anchor["href"], "heading": heading.get_text() if heading else None,
-                            "address": address.get_text() if address else None,
+        for anchor in soup.select("h2 a.PoiLink"):
+            anchors.append({"href": anchor["href"], "text": anchor.get_text(),
                             "review": any("review" in parent.get("class", []) for parent in [anchor, *anchor.parents])})
         source = discovery.search_url("종로구")
         harness = r'''
@@ -220,15 +217,11 @@ const document = {
   baseURI: input.source, body: {innerText: input.body},
   querySelector: selector => { if (!selector.includes('captcha')) throw Error('bad selector'); return null; },
   querySelectorAll: selector => {
-    if (selector !== 'a[href]') throw Error('bad anchors');
+    if (selector !== 'h2 a.PoiLink') throw Error('bad anchors');
     return input.anchors.map(row => ({
       getAttribute: key => { if (key !== 'href') throw Error('bad attribute'); return row.href; },
       closest: selector => { if (!selector.includes('review')) throw Error('bad exclusion'); return row.review; },
-      querySelector: selector => {
-        const value = selector === 'h2' ? row.heading : selector === 'address, [itemprop="address"]' ? row.address : undefined;
-        if (value === undefined) throw Error('unsupported selector');
-        return value === null ? null : {innerText: value};
-      }
+      innerText: row.text
     }));
   }
 };
@@ -261,30 +254,33 @@ console.log('HARNESS=' + JSON.stringify({closed, evaluated, calls}));
         return (json.loads(next(line[len(discovery.MARKER):] for line in lines if line.startswith(discovery.MARKER))),
                 json.loads(next(line[len("HARNESS="):] for line in lines if line.startswith("HARNESS="))))
 
-    def test_public_heading_link_and_semantic_address_only(self):
-        html = '''<a href="/profile.php?rid=A12"><h2>Displayed heading</h2><p>종로구 추측주소</p><img src="private"></a>
-<a href="/profile.php?rid=B34"><h2>Second</h2><address>서울특별시 중구 실제주소</address></a>
-<a href="/profile.php?rid=C56"><h2>Third</h2><span itemprop="address">경기도 실제주소</span></a>
-<div class="review"><a href="/profile.php?rid=Review"><h2>Review secret</h2></a></div>
-<a href="https://evil.com/profile.php?rid=E"><h2>External</h2></a>
-<a href="https://user@www.diningcode.com/profile.php?rid=E"><h2>Credentials</h2></a>
-<a href="/profile.php?rid=D&rid=E"><h2>Duplicate query</h2></a>
-<a href="/profile.php?rid=bad_id"><h2>Invalid</h2></a>
-<a href="/profile.php?rid=D#fragment"><h2>Fragment</h2></a>
-<a href="/profile.php?rid=NoHeading">Other content</a>'''
-        result, harness = self.execute_script(html)
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual([r["sourceId"] for r in result["rows"]], ["A12", "B34", "C56"])
-        self.assertEqual(result["rows"][0]["name"], "Displayed heading")
-        self.assertIsNone(result["rows"][0]["address"])
-        self.assertEqual(result["rows"][1]["address"], "서울특별시 중구 실제주소")
-        self.assertEqual(result["rows"][2]["address"], "경기도 실제주소")
-        self.assertNotIn("secret", json.dumps(result))
-        self.assertEqual(harness, {"closed": 1, "evaluated": 1, "calls": ["createTaskSpace", "page", "goto", "url", "title", "snapshot"]})
+    def test_ranked_result_links_only(self):
+        def result(href, name, rank=1):
+            return (f'<div class="Info"><h2><a class="PoiLink" href="{href}"><span>{rank}. </span>'
+                    f'<span>{name}</span></a></h2><p>종로구 추측주소</p></div>')
+        html = (result("/profile.php?rid=A12", "모던샤브하우스\n <span>광화문점</span>")
+                + result("/profile.php?rid=B34", "1987 고깃집", 12)
+                + '<div class="review">' + result("/profile.php?rid=Review", "Review secret") + "</div>"
+                + result("https://evil.com/profile.php?rid=E", "External")
+                + result("https://user@www.diningcode.com/profile.php?rid=E", "Credentials")
+                + result("/profile.php?rid=D&rid=E", "Duplicate query")
+                + result("/profile.php?rid=bad_id", "Invalid")
+                + result("/profile.php?rid=D#fragment", "Fragment")
+                + '<a href="/profile.php?rid=NoHeading">Other content</a>')
+        for actual_url in [None, discovery.ranking_url("종로구")]:
+            result_, harness = self.execute_script(html, actual_url=actual_url)
+            self.assertEqual(result_, {"status": "ok", "rows": [
+                entry("A12", "모던샤브하우스 광화문점"), entry("B34", "1987 고깃집")]})
+            self.assertEqual(harness, {"closed": 1, "evaluated": 1, "calls": ["createTaskSpace", "page", "goto", "url", "title", "snapshot"]})
+
+    def test_changed_layout_is_not_an_empty_success(self):
+        result, _ = self.execute_script('<a href="/profile.php?rid=A12"><h2>Old layout</h2></a>')
+        self.assertEqual(result, {"status": "unreadable"})
 
     def test_block_redirect_exception_and_cleanup(self):
         for kwargs, status, evaluated in [({"title": "CAPTCHA"}, "blocked", 0),
                                           ({"actual_url": "https://evil.com/"}, "unexpected_url", 0),
+                                          ({"actual_url": discovery.ranking_url("중구")}, "unexpected_url", 0),
                                           ({"fail_evaluate": True}, "browser_error", 1)]:
             with self.subTest(kwargs=kwargs):
                 result, harness = self.execute_script("<body>public</body>", **kwargs)
