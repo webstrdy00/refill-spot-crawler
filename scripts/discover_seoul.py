@@ -29,6 +29,11 @@ def search_url(district):
     return ORIGIN + "/list.dc?query=" + quote(f"서울 {district} 무한리필", safe="")
 
 
+def ranking_url(district):
+    """The search page redirects a district query to this ranking page."""
+    return ORIGIN + "/rank/" + quote(f"서울-{district}-무한리필", safe="-")
+
+
 def profile_id(url):
     if not isinstance(url, str):
         return None
@@ -44,6 +49,7 @@ def profile_id(url):
 
 def browser_script(district):
     source = json.dumps(search_url(district))
+    ranking = json.dumps(ranking_url(district))
     return r'''let task;
 let owned;
 let result = {status: "protocol_error"};
@@ -56,15 +62,14 @@ try {
   const view = await owned.snapshot();
   const blocked = /captcha|access\s*denied|verify you are human|접근\s*(차단|제한)|자동\s*입력\s*방지/i;
   if (blocked.test(title + " " + JSON.stringify(view))) result = {status: "blocked"};
-  else if (url !== SOURCE) result = {status: "unexpected_url"};
+  else if (url !== SOURCE && url !== RANKING) result = {status: "unexpected_url"};
   else result = await owned.evaluate(() => {
     const blocked = /captcha|access\s*denied|verify you are human|접근\s*(차단|제한)|자동\s*입력\s*방지/i;
     if (blocked.test(document.body.innerText) || document.querySelector('[id*="captcha"], iframe[src*="captcha"]'))
       return {status: "blocked"};
     const rows = [];
-    for (const anchor of document.querySelectorAll("a[href]")) {
-      const heading = anchor.querySelector("h2");
-      if (!heading || anchor.closest('[itemprop="review"], .review, .reviews')) continue;
+    for (const anchor of document.querySelectorAll("h2 a.PoiLink")) {
+      if (anchor.closest('[itemprop="review"], .review, .reviews')) continue;
       let url;
       try { url = new URL(anchor.getAttribute("href"), document.baseURI); }
       catch { continue; }
@@ -72,12 +77,12 @@ try {
       if (url.origin !== "https://www.diningcode.com" || url.username || url.password ||
           url.pathname !== "/profile.php" || url.hash ||
           [...url.searchParams.keys()].length !== 1 || !/^[A-Za-z0-9]+$/.test(id || "")) continue;
-      // Only semantic address text inside this result, never a query/district fallback.
-      const address = anchor.querySelector('address, [itemprop="address"]');
-      rows.push({sourceId: id, sourceUrl: url.href, name: heading.innerText.trim(),
-                 address: address ? address.innerText.trim() || null : null});
+      // Results show no address; never fall back to the queried district.
+      const name = anchor.innerText.replace(/^\s*\d+\.\s*/, "").replace(/\s+/g, " ").trim();
+      rows.push({sourceId: id, sourceUrl: url.href, name, address: null});
     }
-    return {status: "ok", rows};
+    // Every district has results, so an empty list means the layout changed.
+    return rows.length ? {status: "ok", rows} : {status: "unreadable"};
   });
 } catch (error) {
   result = {status: /timeout/i.test(String(error)) ? "timeout" : "browser_error"};
@@ -87,13 +92,15 @@ try {
   }
 }
 console.log("SEOUL_DISCOVERY_RESULT=" + JSON.stringify(result));
-'''.replace("SOURCE", source)
+'''.replace("SOURCE", source).replace("RANKING", ranking)
 
 
 def fetch_district(district):
     try:
+        # ego-browser prints console.log to stderr, so read both streams as one.
         completed = subprocess.run(
-            ["ego-browser", "nodejs"], input=browser_script(district), capture_output=True,
+            ["ego-browser", "nodejs"], input=browser_script(district),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", timeout=120,
         )
     except subprocess.TimeoutExpired:
@@ -112,7 +119,7 @@ def fetch_district(district):
         status = result.get("status")
         if status == "ok" and isinstance(result.get("rows"), list):
             return {"status": status, "rows": result["rows"]}
-        if status in {"blocked", "unexpected_url", "timeout", "browser_error", "cleanup_error"}:
+        if status in {"blocked", "unexpected_url", "unreadable", "timeout", "browser_error", "cleanup_error"}:
             return {"status": status}
     except (ValueError, TypeError):
         pass
@@ -176,8 +183,8 @@ def discover(manifest, checkpoint, output, *, limit=3, confirm_source_permission
     manifest, checkpoint, output = paths
     entries = json.loads(manifest.read_text(encoding="utf-8-sig"))
     validate_manifest(entries)
-    if len(entries) != 436 or any(profile_id(entry["sourceUrl"]) != entry["sourceId"] for entry in entries):
-        raise ValueError("Existing manifest must contain exactly 436 unique alphanumeric DiningCode IDs")
+    if not entries or any(profile_id(entry["sourceUrl"]) != entry["sourceId"] for entry in entries):
+        raise ValueError("Existing manifest must contain unique alphanumeric DiningCode IDs")
     fingerprint = digest(entries)
     if checkpoint.exists():
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
